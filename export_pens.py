@@ -2,6 +2,71 @@ import bs4
 import json
 import requests
 import os
+from collections import defaultdict
+
+CACHE_PATH = "data/finished_games.json"
+CACHE_VERSION = 2
+
+
+def _team_id(team):
+    if not team or team.get("id") is None:
+        return None
+    return int(team["id"])
+
+
+def _distinguishing_letter(city, other_cities):
+    city = (city or "").upper()
+    for index, letter in enumerate(city):
+        if all(index >= len(other) or other[index] != letter for other in other_cities):
+            return letter
+    return ""
+
+
+def build_abbreviation_resolver(games):
+    teams = {}
+    for game in games:
+        for side in ("receveur", "visiteur"):
+            team = game.get(side) or {}
+            team_id = _team_id(team)
+            if team_id is not None:
+                teams[team_id] = team
+
+    grouped = defaultdict(list)
+    for team_id, team in teams.items():
+        abbreviation = (team.get("abreviation") or "").strip().upper()
+        if abbreviation:
+            grouped[abbreviation].append(team_id)
+
+    resolver = {}
+    used = set()
+    for abbreviation, team_ids in grouped.items():
+        for team_id in sorted(team_ids):
+            candidate = abbreviation
+            if candidate in used:
+                city = teams[team_id].get("libelle_court") or ""
+                other_cities = [
+                    teams[other_id].get("libelle_court") or ""
+                    for other_id in team_ids
+                    if other_id != team_id
+                ]
+                candidate = f"{abbreviation}{_distinguishing_letter(city, other_cities)}"
+                suffix = 2
+                while candidate in used:
+                    candidate = f"{abbreviation}{suffix}"
+                    suffix += 1
+            used.add(candidate)
+            resolver[team_id] = candidate
+
+    ambiguous = {abbreviation for abbreviation, team_ids in grouped.items() if len(team_ids) > 1}
+    return resolver, ambiguous
+
+
+def _format_abbreviation(team, resolver):
+    team_id = _team_id(team)
+    if team_id in resolver:
+        return resolver[team_id]
+    return (team or {}).get("abreviation") or ""
+
 
 def get_all_magnus_games():
     url = "https://liguemagnus.com/wp-admin/admin-ajax.php"
@@ -37,7 +102,7 @@ def get_all_d1_games():
     response = requests.post(url, data=data)
     return response.json()
 
-def get_game_penalties(base_url, game_id: int) -> str:
+def get_game_penalties(base_url, game_id: int, abbreviation_resolver) -> str:
     url = f"{base_url}/rencontre/{game_id}/"
     response = requests.get(url)
     """
@@ -61,10 +126,10 @@ def get_game_penalties(base_url, game_id: int) -> str:
             continue
         formatted_penalty = [
             "/".join(game_data['date_rencontre_non_formate'].split(' ')[0].replace('-', '/').split('/')[::-1]),
-            game_data['receveur']['abreviation'],
-            game_data['visiteur']['abreviation'],
+            _format_abbreviation(game_data['receveur'], abbreviation_resolver),
+            _format_abbreviation(game_data['visiteur'], abbreviation_resolver),
             f"{int(penalty['temps']/3600):02}:{(int(penalty['temps']/60)%60):02}:{(penalty['temps']%60):02}",
-            penalty['equipe']['abreviation'],
+            _format_abbreviation(penalty['equipe'], abbreviation_resolver),
             penalty['joueur']['nom_complet'] if penalty['joueur'] else "",
             penalty['substitution']['nom_complet'] if penalty['substitution'] else "",
             f"{penalty['temps_penalite'] if penalty['temps_penalite'] else 2}:00",
@@ -78,38 +143,70 @@ def get_game_penalties(base_url, game_id: int) -> str:
     #     f.write(formatted_dump)
     return formatted_dump
 
+def _cached_rows_use_abbreviation(cached_dump, abbreviations):
+    if not abbreviations:
+        return False
+    for line in cached_dump.split("\n"):
+        fields = line.split("\t")
+        if len(fields) > 4 and (fields[1] in abbreviations or fields[2] in abbreviations or fields[4] in abbreviations):
+            return True
+    return False
+
+
+def _load_cache():
+    if not os.path.exists(CACHE_PATH):
+        return {}, 0
+    with open(CACHE_PATH, 'r') as f:
+        payload = json.load(f)
+    if isinstance(payload, dict) and "version" in payload and "games" in payload:
+        return payload["games"], payload["version"]
+    return payload, 0
+
+
+def _save_cache(data):
+    with open(CACHE_PATH, 'w') as f:
+        json.dump({"version": CACHE_VERSION, "games": data}, f, indent=4)
+
+
+def _needs_refresh(cached_dump, abbreviations, stale_cache):
+    if cached_dump is None:
+        return True
+    return stale_cache and _cached_rows_use_abbreviation(cached_dump, abbreviations)
+
+
 def main():
     magnus_games = get_all_magnus_games()
-    finished_magnus_games = [game for game in magnus_games['data']['data'] if game['etat'] == 'T']
-    print(len(finished_magnus_games), "out of", len(magnus_games['data']['data']), "Magnus games are finished")
-    # Check if file exists
-    if os.path.exists("data/finished_games.json"):
-        with open("data/finished_games.json", 'r') as f:
-            data = json.load(f)
-    else:
-        data = {}
+    magnus_all_games = magnus_games['data']['data']
+    magnus_resolver, magnus_ambiguous = build_abbreviation_resolver(magnus_all_games)
+    finished_magnus_games = [game for game in magnus_all_games if game['etat'] == 'T']
+    print(len(finished_magnus_games), "out of", len(magnus_all_games), "Magnus games are finished")
+    data, cache_version = _load_cache()
+    stale_cache = cache_version < CACHE_VERSION
     for game in finished_magnus_games:
-        if str(game['id']) in data:
+        cached_dump = data.get(str(game['id']))
+        if not _needs_refresh(cached_dump, magnus_ambiguous, stale_cache):
             continue
         try:
-            data[game['id']] = get_game_penalties("https://liguemagnus.com", game['id'])
+            data[str(game['id'])] = get_game_penalties("https://liguemagnus.com", game['id'], magnus_resolver)
         except Exception as e:
             print("Error processing game", game['id'], ":", e)
 
     d1_games = get_all_d1_games()
-    finished_d1_games = [game for game in d1_games['data']['data'] if game['etat'] == 'T']
-    print(len(finished_d1_games), "out of", len(d1_games['data']['data']), "D1 games are finished")
+    d1_all_games = d1_games['data']['data']
+    d1_resolver, d1_ambiguous = build_abbreviation_resolver(d1_all_games)
+    finished_d1_games = [game for game in d1_all_games if game['etat'] == 'T']
+    print(len(finished_d1_games), "out of", len(d1_all_games), "D1 games are finished")
 
     for game in finished_d1_games:
-        if str(game['id']) in data:
+        cached_dump = data.get(str(game['id']))
+        if not _needs_refresh(cached_dump, d1_ambiguous, stale_cache):
             continue
         try:
-            data[game['id']] = get_game_penalties("https://www.hockeyfrance.com/competitions", game['id'])
+            data[str(game['id'])] = get_game_penalties("https://www.hockeyfrance.com/competitions", game['id'], d1_resolver)
         except Exception as e:
             print("Error processing game", game['id'], ":", e)
 
-    with open("data/finished_games.json", 'w') as f:
-        json.dump(data, f, indent=4)
+    _save_cache(data)
 
     magnus_lines = []
     for game in finished_magnus_games:
