@@ -1,8 +1,12 @@
+import base64
+import hashlib
+import hmac
 import html
 import json
 import logging
 import os
 import re
+import struct
 import time
 from pathlib import Path
 from typing import Any, Sequence
@@ -38,6 +42,16 @@ def extractToken(page: str) -> str:
         logging.error("Could not find token")
         raise Exception("Could not find token")
     return token[0]
+
+
+def generate_totp(secret: str, digits: int = 6, period: int = 30, at: float | None = None) -> str:
+    """RFC 6238 TOTP from a base32 seed, so no extra dependency is needed."""
+    normalized = secret.strip().replace(" ", "").upper()
+    key = base64.b32decode(normalized + "=" * (-len(normalized) % 8))
+    counter = int((time.time() if at is None else at) // period)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    return str((struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF) % 10**digits).zfill(digits)
 
 
 def _session_headers() -> dict:
@@ -102,7 +116,7 @@ def create_authenticated_session() -> requests.Session:
 
     s = requests.Session()
     login_page = sendRequest(s, BASE_URL + "/auth/login", "GET")
-    sendRequest(
+    login_response = sendRequest(
         s,
         BASE_URL + "/auth/login",
         "POST",
@@ -112,6 +126,21 @@ def create_authenticated_session() -> requests.Session:
             "password": os.environ.get("HOCKEYNET_PASSWORD", "PASSWORD"),
         },
     )
+    if "/two-factor-challenge" in login_response.url:
+        totp_secret = os.environ.get("HOCKEYNET_TOTP_SECRET", "")
+        if not totp_secret:
+            raise Exception("Two-factor authentication is required but HOCKEYNET_TOTP_SECRET is not set")
+        challenge_response = sendRequest(
+            s,
+            BASE_URL + "/auth/two-factor-challenge",
+            "POST",
+            data={
+                "_token": extractToken(login_response.text),
+                "code": generate_totp(totp_secret),
+            },
+        )
+        if "/two-factor-challenge" in challenge_response.url:
+            raise Exception("Two-factor authentication failed")
     designation_page = sendRequest(s, BASE_URL + "/arbitrage/designation", "GET")
     s.own_person_id = None
     match = re.search(r"/personnes/fiche/(\d+)", designation_page.text)
